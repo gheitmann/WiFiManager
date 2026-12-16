@@ -1,0 +1,474 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using MediaPortal.GUI.Library;
+using MediaPortal.Configuration;
+using NativeWifi;
+using MediaPortal.Dialogs;
+using System.IO;
+
+namespace WiFiManager
+{
+    [PluginIcons("WiFiManager.WiFiManager.png", "WiFiManager.WiFiManagerDisabled.png")]
+    public class GuiWifiManager : GUIWindow, ISetupForm, IShowPlugin
+    {
+        #region Constants
+        public const int WINDOW_ID = 4855;
+        public const string FRIENDLY_NAME = "Wifi Manager";
+        #endregion
+
+        #region Fields
+        int outstandingScans = 0;
+        string selectedSSID = null;
+        WlanClient wlanClient = null;
+        #endregion
+
+        #region Enums
+        enum WinProfileAuthenticationEnumeration { open, shared, WPA, WPAPSK, WPA2, WPA2PSK };
+        enum WinProfileEncryptionEnumeration { none, WEP, TKIP, AES };
+        #endregion
+
+        #region Skin Controls
+        [SkinControlAttribute(50)]
+        protected GUIFacadeControl GUI_facadeWlans = null;
+        [SkinControlAttribute(2)]
+        protected GUIButtonControl GUI_btnScan = null;
+        [SkinControlAttribute(3)]
+        protected GUIButtonControl GUI_btnRefresh = null;
+        #endregion
+
+        #region ISetupForm
+        string ISetupForm.Author()
+        {
+            return "offbyone";
+        }
+
+        bool ISetupForm.CanEnable()
+        {
+            return true;
+        }
+
+        bool ISetupForm.DefaultEnabled()
+        {
+            return true;
+        }
+
+        string ISetupForm.Description()
+        {
+            return "This Plugin list available wirelesse networks and allow connecting to one.";
+        }
+
+        bool ISetupForm.GetHome(out string strButtonText, out string strButtonImage, out string strButtonImageFocus, out string strPictureImage)
+        {
+            strButtonText = FRIENDLY_NAME;
+            strButtonImage = String.Empty;
+            strButtonImageFocus = String.Empty;
+            strPictureImage = @"hover_WifiManager.png";
+            return true;
+        }
+
+        int ISetupForm.GetWindowId()
+        {
+            return GetID;
+        }
+
+        bool ISetupForm.HasSetup()
+        {
+            return false;
+        }
+
+        string ISetupForm.PluginName()
+        {
+            return "WifiManager";
+        }
+
+        void ISetupForm.ShowPlugin()
+        {
+            
+        }
+        #endregion
+
+        #region IShowPlugin
+        bool IShowPlugin.ShowDefaultHome()
+        {
+            return false;
+        }
+        #endregion
+
+        #region GUIWindow overrides
+        public override int GetID
+        {
+            get { return WINDOW_ID; }
+            set { base.GetID = value; }
+        }
+
+        public override string GetModuleName()
+        {
+            return FRIENDLY_NAME;
+        }
+
+        public override bool Init()
+        {
+            return Load(GUIGraphicsContext.Skin + @"\WifiManager.xml");
+        }
+
+        protected override void OnPageLoad()
+        {
+            if (wlanClient == null)
+            {
+                try
+                {
+                    wlanClient = new WlanClient();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("WiFiManager: Error creating WlanClient: {0}", ex.Message);
+                    wlanClient = null;
+                    ShowMessage(ex.Message, "Wifi Manager Error");    
+                }
+            }
+            if (wlanClient != null)
+            {
+                foreach (var nic in wlanClient.Interfaces) nic.WlanNotification += new WlanClient.WlanInterface.WlanNotificationEventHandler(nic_WlanNotification);
+                FindNetworks();
+                GUI_btnScan.IsEnabled = true;
+                GUI_btnRefresh.IsEnabled = true;
+            }
+            else
+            {
+                GUI_btnScan.IsEnabled = false;
+                GUI_btnRefresh.IsEnabled = false;
+            }
+            GUIPropertyManager.SetProperty("#itemtype", "Networks");
+            base.OnPageLoad();
+        }
+
+        protected override void OnClicked(int controlId, GUIControl control, MediaPortal.GUI.Library.Action.ActionType actionType)
+        {
+            if (control == GUI_btnScan)
+            {
+                outstandingScans = wlanClient.Interfaces.Length;
+                GUIWaitCursor.Init(); GUIWaitCursor.Show(); // init and show the wait cursor in MediaPortal
+                foreach (WlanClient.WlanInterface wlanIface in wlanClient.Interfaces) wlanIface.Scan();
+            }
+            else if (control == GUI_btnRefresh)
+            {
+                FindNetworks();
+                GUIControl.FocusControl(GetID, GUI_facadeWlans.GetID);
+            }
+            else if (control == GUI_facadeWlans)
+            {
+                GUIDialogMenu dlgWlanOptions = (GUIDialogMenu)GUIWindowManager.GetWindow((int)GUIWindow.Window.WINDOW_DIALOG_MENU);
+                if (dlgWlanOptions == null) return;
+                string ssid = GUI_facadeWlans.SelectedListItem.Label;
+                dlgWlanOptions.Reset();
+                dlgWlanOptions.SetHeading(ssid);
+                WlanClient.WlanInterface nic = (WlanClient.WlanInterface)GUI_facadeWlans.SelectedListItem.TVTag;
+                Wlan.WlanAvailableNetwork network = (Wlan.WlanAvailableNetwork)GUI_facadeWlans.SelectedListItem.AlbumInfoTag;
+                if ((network.flags & Wlan.WlanAvailableNetworkFlags.Connected) == Wlan.WlanAvailableNetworkFlags.Connected)
+                {
+                    dlgWlanOptions.Add(new GUIListItem("Disconnect"));
+                    if (!string.IsNullOrEmpty(network.profileName)) dlgWlanOptions.Add(new GUIListItem("Save Profile To XML"));
+                }
+                else
+                {
+                    dlgWlanOptions.Add(new GUIListItem("Connect"));
+                    if (!string.IsNullOrEmpty(network.profileName)) dlgWlanOptions.Add(new GUIListItem("Delete Profile"));
+                }
+                dlgWlanOptions.DoModal(GetID);
+                if (dlgWlanOptions.SelectedId == -1) return;
+                if (dlgWlanOptions.SelectedLabelText == "Connect")
+                {
+                    ConnectNetwork(ssid, nic, network);
+                }
+                else if (dlgWlanOptions.SelectedLabelText == "Disconnect")
+                {
+                    Log.Info("WiFiManager: Disconnecting from WLAN '{0}'", ssid);
+                    nic.Disconnect();
+                }
+                else if (dlgWlanOptions.SelectedLabelText == "Delete Profile")
+                {
+                    Log.Info("WiFiManager: Deleting WLAN Profile '{0}'", network.profileName);
+                    nic.DeleteProfile(network.profileName);
+                    FindNetworks();
+                }
+                else if (dlgWlanOptions.SelectedLabelText == "Save Profile To XML")
+                {
+                    File.WriteAllText(Config.GetFile(Config.Dir.Log, string.Format("{0}#{1}#{2}.xml", network.profileName, network.dot11DefaultAuthAlgorithm.ToString(), network.dot11DefaultCipherAlgorithm.ToString())), nic.GetProfileXml(network.profileName));
+                }
+            }
+            else base.OnClicked(controlId, control, actionType);
+        }
+        #endregion
+
+        internal static bool GetUserInputString(ref string sString, bool password)
+        {
+            VirtualKeyboard keyBoard = (VirtualKeyboard)GUIWindowManager.GetWindow((int)GUIWindow.Window.WINDOW_VIRTUAL_KEYBOARD);
+            if (keyBoard == null) return false;
+            keyBoard.Reset();
+            keyBoard.Text = sString;
+            keyBoard.Password = password;
+            keyBoard.DoModal(GUIWindowManager.ActiveWindow);
+            if (keyBoard.IsConfirmed) sString = keyBoard.Text;
+            return keyBoard.IsConfirmed;
+        }
+
+        internal static void ShowMessage(string message, string header = "Wifi Manager")
+        {
+            GUIDialogNotify dlg_error = (GUIDialogNotify)GUIWindowManager.GetWindow((int)GUIWindow.Window.WINDOW_DIALOG_NOTIFY);
+            if (dlg_error != null)
+            {
+                dlg_error.Reset();
+                dlg_error.SetImage(string.Format(@"{0}\Media\WifiManager\WiFi.png", GUIGraphicsContext.Skin));
+                dlg_error.SetHeading(header);
+                dlg_error.SetText(message);
+                dlg_error.DoModal(GUIWindowManager.ActiveWindow);
+            }
+        }
+
+        /// <summary>
+        /// Converts a 802.11 SSID to a string.
+        /// </summary>
+        internal static string GetStringForSSID(Wlan.Dot11Ssid ssid)
+        {
+            return Encoding.ASCII.GetString(ssid.SSID, 0, (int)ssid.SSIDLength);
+        }
+
+        void nic_WlanNotification(Wlan.WlanNotificationData notifyData)
+        {
+            if (notifyData.notificationSource == Wlan.WlanNotificationSource.ACM)
+            {
+                if (outstandingScans > 0 && (notifyData.notificationCode == (int)NativeWifi.Wlan.WlanNotificationCodeAcm.ScanComplete || notifyData.notificationCode == (int)NativeWifi.Wlan.WlanNotificationCodeAcm.ScanFail))
+                {
+                    outstandingScans--;
+                    if (outstandingScans <= 0)
+                    {
+                        if (GUIWindowManager.ActiveWindow == GetID)
+                        {
+                            GUIWindowManager.SendThreadCallback((p1, p2, o) =>
+                            {
+                                GUIWaitCursor.Hide(); // hide the wait cursor in MediaPortal
+                                FindNetworks();
+                                GUIControl.FocusControl(GetID, GUI_facadeWlans.GetID);
+                                return 0;
+                            }, 0, 0, null);
+                        }
+                    }
+                }
+                else if (notifyData.notificationCode == (int)NativeWifi.Wlan.WlanNotificationCodeAcm.ConnectionAttemptFail)
+                {
+                    ShowMessage("Connection failed!", "Wifi Manager Error");
+                }
+                else if (notifyData.notificationCode == (int)NativeWifi.Wlan.WlanNotificationCodeAcm.ConnectionComplete)
+                {
+                    string connectedTo = "";
+                    try
+                    {
+                        connectedTo = wlanClient.Interfaces.First(i => i.InterfaceGuid == notifyData.interfaceGuid).CurrentConnection.profileName;
+                        connectedTo = " to " + connectedTo;
+                    }
+                    catch (Exception) { }
+                    if (GUIWindowManager.ActiveWindow == GetID)
+                    {
+                        GUIWindowManager.SendThreadCallback((p1, p2, o) =>
+                        {
+                            ShowMessage(string.Format("Successfully connected{0}!", connectedTo));
+                            FindNetworks();
+                            return 0;
+                        }, 0, 0, null);
+                    }
+                }
+            }
+            else if (notifyData.notificationSource == Wlan.WlanNotificationSource.MSM)
+            {
+                if (notifyData.notificationCode == (int)Wlan.WlanNotificationCodeMsm.Disconnected)
+                {
+                    if (GUIWindowManager.ActiveWindow == GetID)
+                    {
+                        GUIWindowManager.SendThreadCallback((p1, p2, o) =>
+                        {
+                            ShowMessage("Successfully disconnected!");
+                            FindNetworks();
+                            return 0;
+                        }, 0, 0, null);
+                    }
+                }
+            }
+        }
+
+        void FindNetworks()
+        {
+            if (GUI_facadeWlans == null) return;
+
+            selectedSSID = GUI_facadeWlans.SelectedListItem != null ? GUI_facadeWlans.SelectedListItem.Label : null; // remember the currently selected one
+            int selectedIndex = 0; // index to select when the currently selected one is found in the new list
+            GUI_facadeWlans.Clear();
+            
+
+            foreach (WlanClient.WlanInterface wlanIface in wlanClient.Interfaces)
+            {
+                Wlan.WlanAvailableNetwork[] networks = wlanIface.GetAvailableNetworkList(0);
+                Dictionary<string, List<Wlan.WlanAvailableNetwork>> hashedNetworks = new Dictionary<string, List<Wlan.WlanAvailableNetwork>>();
+                foreach (Wlan.WlanAvailableNetwork network in networks)
+                {
+                    string ssid = GetStringForSSID(network.dot11Ssid);
+                    if (!string.IsNullOrEmpty(ssid))
+                    {
+                        List<Wlan.WlanAvailableNetwork> networksForSSID = null;
+                        if (!hashedNetworks.TryGetValue(ssid, out networksForSSID)) hashedNetworks[ssid] = networksForSSID = new List<Wlan.WlanAvailableNetwork>();
+                        networksForSSID.Add(network);
+                    }
+                }
+                foreach (List<Wlan.WlanAvailableNetwork> networklist in hashedNetworks.Values.OrderByDescending(v => v.Max(n => n.wlanSignalQuality)))
+                {
+                    networklist.Sort((n1,n2) => 
+                    {
+                        int result = ((int)n2.flags).CompareTo((int)n1.flags); // the higher the flags the earlier in the list
+                        if (result == 0) result = n2.wlanSignalQuality.CompareTo(n1.wlanSignalQuality); // equal flags -> sort by signal strength descending
+                        return result;
+                    });
+                    Wlan.WlanAvailableNetwork network = networklist[0];
+                    if (network.networkConnectable)
+                    {
+                        GUIListItem item = new GUIListItem(GetStringForSSID(network.dot11Ssid));
+                        if (item.Label == selectedSSID) selectedIndex = GUI_facadeWlans.Count;
+                        if (item.Label.Length == 0) item.Label = "No SSID";
+                        item.Label2 = network.wlanSignalQuality.ToString() + "%";
+                        if (network.securityEnabled) item.IconImage = "WifiManager/Secure.png";
+                        item.IsPlayed = (network.flags & Wlan.WlanAvailableNetworkFlags.Connected) == Wlan.WlanAvailableNetworkFlags.Connected;
+                        if (!item.IsPlayed) item.IsRemote = (network.flags & Wlan.WlanAvailableNetworkFlags.HasProfile) == Wlan.WlanAvailableNetworkFlags.HasProfile;
+                        item.AlbumInfoTag = network;
+                        item.TVTag = wlanIface;
+                        GUI_facadeWlans.Add(item);
+                    }
+                }
+            }
+
+            GUIPropertyManager.SetProperty("#itemcount", GUI_facadeWlans.Count.ToString());
+            GUI_facadeWlans.SelectedListItemIndex = selectedIndex;
+        }
+
+        void ConnectNetwork(string ssid, WlanClient.WlanInterface nic, Wlan.WlanAvailableNetwork network)
+        {
+            if (!string.IsNullOrEmpty(network.profileName))
+            {
+                Log.Info("WiFiManager: Using existing Profile to connect to WLAN '{0}'", ssid);
+                bool success = nic.ConnectSynchronously(Wlan.WlanConnectionMode.Profile, Wlan.Dot11BssType.Any, network.profileName, 15000);
+                FindNetworks();
+            }
+            else
+            {
+                if (network.securityEnabled)
+                {
+                    string key = "";
+                    if (GetUserInputString(ref key, false) && key.Length > 0)
+                    {
+                        Log.Info("WiFiManager: Building new Profile to connect to WLAN '{0}'", ssid);
+                        string profileXml = GetProfileXml(ssid, key, network.dot11DefaultAuthAlgorithm, network.dot11DefaultCipherAlgorithm);
+                        if (profileXml != null)
+                        {
+                            string error = null;
+                            try
+                            {
+                                Wlan.WlanReasonCode reasonCode = nic.SetProfile(Wlan.WlanProfileFlags.User, profileXml, true);
+                                if (reasonCode != Wlan.WlanReasonCode.Success) error = reasonCode.ToString();
+                            }
+                            catch (Exception ex)
+                            {
+                                error = ex.Message;
+                            }
+                            if (error == null)
+                            {
+                                nic.Connect(Wlan.WlanConnectionMode.Profile, Wlan.Dot11BssType.Any, ssid);
+                            }
+                            else
+                            {
+                                Log.Warn("WiFiManager: Setting Profile for WLAN '{0}' failed: '{1}'", ssid, error);
+                                ShowMessage(error, "Wifi Manager Error");
+                            }
+                        }
+                        else
+                        {
+                            // don't know how to build profile
+                            ShowMessage("Unable to build profile. Connect in Windows and save profile to xml in MP.", "Wifi Manager Error");
+                        }
+                    }
+                }
+                else
+                {
+                    Log.Info("WiFiManager: Connecting to unsecured WLAN '{0}'", ssid);
+                    nic.Connect(Wlan.WlanConnectionMode.Auto, Wlan.Dot11BssType.Any, network.dot11Ssid, 0);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Create a valid Profile xml according to: http://msdn.microsoft.com/en-us/library/ms707381(v=VS.85).aspx
+        /// </summary>
+        /// <param name="ssid"></param>
+        /// <param name="key"></param>
+        /// <param name="authAlg"></param>
+        /// <param name="encAlg"></param>
+        /// <returns></returns>
+        string GetProfileXml(string ssid, string key, Wlan.Dot11AuthAlgorithm authAlg, Wlan.Dot11CipherAlgorithm encAlg)
+        {
+            WinProfileAuthenticationEnumeration? auth = null;
+            WinProfileEncryptionEnumeration? enc = null;
+            switch (authAlg)
+            {
+                case Wlan.Dot11AuthAlgorithm.IEEE80211_SharedKey:
+                    auth = WinProfileAuthenticationEnumeration.open;
+                    enc = WinProfileEncryptionEnumeration.WEP;
+                    break;
+                case Wlan.Dot11AuthAlgorithm.WPA_PSK:
+                    auth = WinProfileAuthenticationEnumeration.WPAPSK;
+                    break;
+                case Wlan.Dot11AuthAlgorithm.RSNA_PSK:
+                    auth = WinProfileAuthenticationEnumeration.WPA2PSK;
+                    break;
+            }
+            switch (encAlg)
+            {
+                case Wlan.Dot11CipherAlgorithm.TKIP:
+                    enc = WinProfileEncryptionEnumeration.TKIP;
+                    break;
+                case Wlan.Dot11CipherAlgorithm.CCMP:
+                    enc = WinProfileEncryptionEnumeration.AES;
+                    break;
+            }
+
+            if (enc == null || auth == null)
+            {
+                Log.Warn("WiFiManager: No known Mapping to create Profile '{0}' for AuthAlg: '{1}' and CipherAlg: '{2}'", ssid, authAlg.ToString(), encAlg.ToString());
+                return null;
+            }
+
+            return string.Format(@"<?xml version=""1.0""?>
+<WLANProfile xmlns=""http://www.microsoft.com/networking/WLAN/profile/v1"">
+	<name>{0}</name>
+	<SSIDConfig>
+		<SSID>
+			<name>{0}</name>
+		</SSID>
+	</SSIDConfig>
+	<connectionType>ESS</connectionType>
+	<connectionMode>auto</connectionMode>
+	<MSM>
+		<security>
+			<authEncryption>
+				<authentication>{2}</authentication>
+				<encryption>{3}</encryption>
+				<useOneX>false</useOneX>
+			</authEncryption>
+			<sharedKey>
+				<keyType>passPhrase</keyType>
+				<protected>false</protected>
+				<keyMaterial>{1}</keyMaterial>
+			</sharedKey>
+		</security>
+	</MSM>
+</WLANProfile>", ssid, key, auth.ToString(), enc.ToString());
+        }
+    }
+}
