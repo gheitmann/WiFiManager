@@ -7,6 +7,8 @@ using MediaPortal.Configuration;
 using NativeWifi;
 using MediaPortal.Dialogs;
 using System.IO;
+using System.Diagnostics;
+using System.Text.RegularExpressions;
 
 namespace WiFiManager
 {
@@ -22,6 +24,7 @@ namespace WiFiManager
         int outstandingScans = 0;
         string selectedSSID = null;
         WlanClient wlanClient = null;
+        bool useNetsh = false;
         #endregion
 
         #region Enums
@@ -115,31 +118,36 @@ namespace WiFiManager
 
         protected override void OnPageLoad()
         {
-            if (wlanClient == null)
+            bool nativeOk = false;
+            try
+            {
+                if (wlanClient == null) wlanClient = new WlanClient();
+                var interfaces = wlanClient.Interfaces;
+                foreach (var nic in interfaces) nic.WlanNotification += new WlanClient.WlanInterface.WlanNotificationEventHandler(nic_WlanNotification);
+                FindNetworks();
+                Log.Info("WiFiManager: Network scan initialized, {0} interface(s), {1} network(s) listed", interfaces.Length, GUI_facadeWlans.Count);
+                nativeOk = true;
+            }
+            catch (Exception ex)
+            {
+                Log.Info("WiFiManager: native WLAN API unavailable ({0}); using netsh fallback", ex.Message);
+                wlanClient = null;
+                useNetsh = true;
+            }
+            if (!nativeOk)
             {
                 try
                 {
-                    wlanClient = new WlanClient();
+                    FindNetworksNetsh();
+                    Log.Info("WiFiManager: Network scan initialized (netsh fallback), 1 interface(s), {0} network(s) listed", GUI_facadeWlans.Count);
                 }
                 catch (Exception ex)
                 {
-                    Log.Warn("WiFiManager: Error creating WlanClient: {0}", ex.Message);
-                    wlanClient = null;
-                    ShowMessage(ex.Message, "Wifi Manager Error");    
+                    Log.Warn("WiFiManager: netsh fallback failed: {0}", ex.Message);
                 }
             }
-            if (wlanClient != null)
-            {
-                foreach (var nic in wlanClient.Interfaces) nic.WlanNotification += new WlanClient.WlanInterface.WlanNotificationEventHandler(nic_WlanNotification);
-                FindNetworks();
-                GUI_btnScan.IsEnabled = true;
-                GUI_btnRefresh.IsEnabled = true;
-            }
-            else
-            {
-                GUI_btnScan.IsEnabled = false;
-                GUI_btnRefresh.IsEnabled = false;
-            }
+            GUI_btnScan.IsEnabled = true;
+            GUI_btnRefresh.IsEnabled = true;
             GUIPropertyManager.SetProperty("#itemtype", "Networks");
             base.OnPageLoad();
         }
@@ -148,7 +156,15 @@ namespace WiFiManager
         {
             if (control == GUI_btnScan)
             {
+                if (useNetsh)
+                {
+                    Log.Info("WiFiManager: Scan requested via netsh");
+                    RunNetsh("wlan show networks mode=bssid");
+                    FindNetworks();
+                    return;
+                }
                 outstandingScans = wlanClient.Interfaces.Length;
+                Log.Info("WiFiManager: Scan requested on {0} interface(s)", wlanClient.Interfaces.Length);
                 GUIWaitCursor.Init(); GUIWaitCursor.Show(); // init and show the wait cursor in MediaPortal
                 foreach (WlanClient.WlanInterface wlanIface in wlanClient.Interfaces) wlanIface.Scan();
             }
@@ -161,7 +177,23 @@ namespace WiFiManager
             {
                 GUIDialogMenu dlgWlanOptions = (GUIDialogMenu)GUIWindowManager.GetWindow((int)GUIWindow.Window.WINDOW_DIALOG_MENU);
                 if (dlgWlanOptions == null) return;
+                if (GUI_facadeWlans.SelectedListItem == null) return;
                 string ssid = GUI_facadeWlans.SelectedListItem.Label;
+                if (useNetsh)
+                {
+                    dlgWlanOptions.Reset();
+                    dlgWlanOptions.SetHeading(ssid);
+                    dlgWlanOptions.Add(new GUIListItem("Connect"));
+                    dlgWlanOptions.DoModal(GetID);
+                    if (dlgWlanOptions.SelectedLabelText == "Connect")
+                    {
+                        Log.Info("WiFiManager: Connecting via netsh to WLAN '{0}'", ssid);
+                        string output = RunNetsh(string.Format("wlan connect name=\"{0}\"", ssid));
+                        Log.Info("WiFiManager: netsh connect result: {0}", output.Trim());
+                        FindNetworks();
+                    }
+                    return;
+                }
                 dlgWlanOptions.Reset();
                 dlgWlanOptions.SetHeading(ssid);
                 WlanClient.WlanInterface nic = (WlanClient.WlanInterface)GUI_facadeWlans.SelectedListItem.TVTag;
@@ -301,6 +333,12 @@ namespace WiFiManager
         {
             if (GUI_facadeWlans == null) return;
 
+            if (useNetsh)
+            {
+                FindNetworksNetsh();
+                return;
+            }
+
             selectedSSID = GUI_facadeWlans.SelectedListItem != null ? GUI_facadeWlans.SelectedListItem.Label : null; // remember the currently selected one
             int selectedIndex = 0; // index to select when the currently selected one is found in the new list
             GUI_facadeWlans.Clear();
@@ -346,6 +384,99 @@ namespace WiFiManager
             }
 
             GUIPropertyManager.SetProperty("#itemcount", GUI_facadeWlans.Count.ToString());
+            Log.Info("WiFiManager: Networks found: {0}", GUI_facadeWlans.Count);
+            GUI_facadeWlans.SelectedListItemIndex = selectedIndex;
+        }
+
+        private class NetshNetwork
+        {
+            public string Ssid;
+            public int Signal;
+            public bool Secure;
+        }
+
+        private static string RunNetsh(string arguments)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("netsh", arguments);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                psi.StandardOutputEncoding = System.Text.Encoding.Default;
+                using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(15000);
+                    return output ?? string.Empty;
+                }
+            }
+            catch (Exception ex)
+            {
+                return "ERROR: " + ex.Message;
+            }
+        }
+
+        private static List<NetshNetwork> ParseNetshNetworks(string output)
+        {
+            List<NetshNetwork> result = new List<NetshNetwork>();
+            NetshNetwork current = null;
+            foreach (string raw in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                Match m = Regex.Match(raw, @"^\s*SSID\s+\d+\s*:\s*(.*)$");
+                if (m.Success)
+                {
+                    if (current != null) result.Add(current);
+                    current = new NetshNetwork { Ssid = m.Groups[1].Value.Trim(), Signal = 0, Secure = false };
+                    continue;
+                }
+                if (current == null) continue;
+                Match ms = Regex.Match(raw, @"^\s*(?:Signal|Signalstärke)\s*:\s*(\d+)\s*%");
+                if (ms.Success) { int.TryParse(ms.Groups[1].Value, out current.Signal); continue; }
+                Match ma = Regex.Match(raw, @"^\s*(?:Authentifizierung|Authentication)\s*:\s*(.+)$");
+                if (ma.Success)
+                {
+                    string auth = ma.Groups[1].Value.Trim();
+                    current.Secure = !Regex.IsMatch(auth, @"^(Offen|Open)$", RegexOptions.IgnoreCase);
+                }
+            }
+            if (current != null) result.Add(current);
+            return result;
+        }
+
+        private static string GetNetshConnectedSsid()
+        {
+            string output = RunNetsh("wlan show interfaces");
+            foreach (string raw in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                Match m = Regex.Match(raw, @"^\s*SSID\s*:\s*(.+)$");
+                if (m.Success) return m.Groups[1].Value.Trim();
+            }
+            return null;
+        }
+
+        private void FindNetworksNetsh()
+        {
+            if (GUI_facadeWlans == null) return;
+            selectedSSID = GUI_facadeWlans.SelectedListItem != null ? GUI_facadeWlans.SelectedListItem.Label : null;
+            int selectedIndex = 0;
+            GUI_facadeWlans.Clear();
+            string connectedSsid = GetNetshConnectedSsid();
+            string output = RunNetsh("wlan show networks mode=bssid");
+            List<NetshNetwork> networks = ParseNetshNetworks(output);
+            foreach (NetshNetwork net in networks.OrderByDescending(n => n.Signal))
+            {
+                if (string.IsNullOrEmpty(net.Ssid)) continue;
+                GUIListItem item = new GUIListItem(net.Ssid);
+                if (item.Label == selectedSSID) selectedIndex = GUI_facadeWlans.Count;
+                item.Label2 = net.Signal.ToString() + "%";
+                item.IconImage = net.Secure ? "WifiManager/Secure.png" : "WifiManager/WiFi.png";
+                item.IsPlayed = !string.IsNullOrEmpty(connectedSsid) && string.Equals(net.Ssid, connectedSsid, StringComparison.OrdinalIgnoreCase);
+                GUI_facadeWlans.Add(item);
+            }
+            GUIPropertyManager.SetProperty("#itemcount", GUI_facadeWlans.Count.ToString());
+            Log.Info("WiFiManager: Networks found: {0}", GUI_facadeWlans.Count);
             GUI_facadeWlans.SelectedListItemIndex = selectedIndex;
         }
 
