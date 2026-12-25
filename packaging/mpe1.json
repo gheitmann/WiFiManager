@@ -1,0 +1,22 @@
+{
+  "name": "WiFiManager",
+  "id": "f4a5b6c7-d8e9-4f0a-9b1c-2d3e4f5a6b7c",
+  "version": [
+    1,
+    1,
+    1,
+    0
+  ],
+  "author": "gheitmann",
+  "homepage": "",
+  "forum_page": "",
+  "description": "WiFiManager plugin for MediaPortal 1.39.",
+  "release_date": "2026-12-25T00:00:00",
+  "files": [
+    {
+      "local": "packaging/payload/{57ecf026-e1b3-45ff-b10c-b2c796972893}-WiFiManager.dll",
+      "dest": "%Plugins%\\Windows\\WiFiManager.dll",
+      "update": "OverwriteIfOlder"
+    }
+  ]
+}
