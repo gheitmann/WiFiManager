@@ -127,6 +127,7 @@ namespace WiFiManager
                 FindNetworks();
                 Log.Info("WiFiManager: Network scan initialized, {0} interface(s), {1} network(s) listed", interfaces.Length, GUI_facadeWlans.Count);
                 nativeOk = true;
+                useNetsh = false;
             }
             catch (Exception ex)
             {
@@ -159,7 +160,6 @@ namespace WiFiManager
                 if (useNetsh)
                 {
                     Log.Info("WiFiManager: Scan requested via netsh");
-                    RunNetsh("wlan show networks mode=bssid");
                     FindNetworks();
                     return;
                 }
@@ -187,6 +187,13 @@ namespace WiFiManager
                     dlgWlanOptions.DoModal(GetID);
                     if (dlgWlanOptions.SelectedLabelText == "Connect")
                     {
+                        // Reject SSIDs containing quotes to prevent netsh argument injection.
+                        if (ssid != null && ssid.IndexOf('"') >= 0)
+                        {
+                            Log.Warn("WiFiManager: Refusing netsh connect for SSID containing quotes");
+                            ShowMessage("Cannot connect to a WLAN whose SSID contains quotes.", "Wifi Manager Error");
+                            return;
+                        }
                         Log.Info("WiFiManager: Connecting via netsh to WLAN '{0}'", ssid);
                         string output = RunNetsh(string.Format("wlan connect name=\"{0}\"", ssid));
                         Log.Info("WiFiManager: netsh connect result: {0}", output.Trim());
@@ -407,9 +414,23 @@ namespace WiFiManager
                 psi.StandardOutputEncoding = System.Text.Encoding.Default;
                 using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(psi))
                 {
-                    string output = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(15000);
-                    return output ?? string.Empty;
+                    StringBuilder output = new StringBuilder();
+                    StringBuilder error = new StringBuilder();
+                    p.OutputDataReceived += (sender, e) => { if (e.Data != null) output.AppendLine(e.Data); };
+                    p.ErrorDataReceived += (sender, e) => { if (e.Data != null) error.AppendLine(e.Data); };
+                    p.BeginOutputReadLine();
+                    p.BeginErrorReadLine();
+                    if (!p.WaitForExit(15000))
+                    {
+                        Log.Warn("WiFiManager: netsh timed out after 15 s; terminating process");
+                        try { p.Kill(); }
+                        catch (Exception killEx) { Log.Warn("WiFiManager: Failed to kill netsh process: {0}", killEx.Message); }
+                        p.WaitForExit(5000);
+                        return "ERROR: netsh timed out";
+                    }
+                    p.WaitForExit();
+                    if (error.Length > 0) Log.Warn("WiFiManager: netsh stderr: {0}", error.ToString().Trim());
+                    return output.ToString();
                 }
             }
             catch (Exception ex)
