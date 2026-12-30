@@ -135,20 +135,22 @@ namespace WiFiManager
                 wlanClient = null;
                 useNetsh = true;
             }
+            bool scanBackendOk = nativeOk;
             if (!nativeOk)
             {
                 try
                 {
                     FindNetworksNetsh();
                     Log.Info("WiFiManager: Network scan initialized (netsh fallback), 1 interface(s), {0} network(s) listed", GUI_facadeWlans.Count);
+                    scanBackendOk = true;
                 }
                 catch (Exception ex)
                 {
                     Log.Warn("WiFiManager: netsh fallback failed: {0}", ex.Message);
                 }
             }
-            GUI_btnScan.IsEnabled = true;
-            GUI_btnRefresh.IsEnabled = true;
+            GUI_btnScan.IsEnabled = scanBackendOk;
+            GUI_btnRefresh.IsEnabled = scanBackendOk;
             GUIPropertyManager.SetProperty("#itemtype", "Networks");
             base.OnPageLoad();
         }
@@ -485,6 +487,8 @@ namespace WiFiManager
             GUI_facadeWlans.Clear();
             string connectedSsid = GetNetshConnectedSsid();
             string output = RunNetsh("wlan show networks mode=bssid");
+            if (output.StartsWith("ERROR:", StringComparison.Ordinal))
+                throw new InvalidOperationException(output.Trim());
             List<NetshNetwork> networks = ParseNetshNetworks(output);
             foreach (NetshNetwork net in networks.OrderByDescending(n => n.Signal))
             {
